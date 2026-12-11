@@ -10,7 +10,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any
 
-from .config import DEFAULT_COLLECT_TIME, SNMP_BACKEND, SNMP_PORT, SNMP_RETRIES, SNMP_TIMEOUT
+from .config import (
+    DEFAULT_COLLECT_TIME,
+    SNMP_BACKEND,
+    SNMP_PORT,
+    SNMP_RETRIES,
+    SNMP_TIMEOUT,
+    SNMPV3_AUTH_PASSWORD,
+    SNMPV3_AUTH_PROTOCOL,
+    SNMPV3_PRIV_PASSWORD,
+    SNMPV3_PRIV_PROTOCOL,
+    SNMPV3_USER,
+)
 from .db import (
     finish_collection_run,
     filtered_port_map,
@@ -29,13 +40,16 @@ from .db import (
 
 try:
     from pysnmp.hlapi.v3arch.asyncio import (
-        CommunityData,
         ContextData,
         ObjectIdentity,
         ObjectType,
         SnmpEngine,
         UdpTransportTarget,
+        UsmUserData,
         bulk_walk_cmd,
+        usmAesCfb128Protocol,
+        usmHMACMD5AuthProtocol,
+        usmHMACSHAAuthProtocol,
     )
 
     PYSNMP_AVAILABLE = True
@@ -133,7 +147,19 @@ def _ip_from_suffix(suffix: str) -> str | None:
     return None
 
 
-async def _walk_pysnmp(host: str, community: str, oid: str) -> list[tuple[str, str]]:
+def _v3_user() -> UsmUserData:
+    auth_protocols = {"MD5": usmHMACMD5AuthProtocol, "SHA": usmHMACSHAAuthProtocol}
+    priv_protocols = {"AES128": usmAesCfb128Protocol, "AES": usmAesCfb128Protocol}
+    return UsmUserData(
+        SNMPV3_USER,
+        authKey=SNMPV3_AUTH_PASSWORD,
+        privKey=SNMPV3_PRIV_PASSWORD,
+        authProtocol=auth_protocols[SNMPV3_AUTH_PROTOCOL.upper()],
+        privProtocol=priv_protocols[SNMPV3_PRIV_PROTOCOL.upper()],
+    )
+
+
+async def _walk_pysnmp(host: str, oid: str) -> list[tuple[str, str]]:
     engine = SnmpEngine()
     target = await UdpTransportTarget.create(
         (host, SNMP_PORT),
@@ -143,7 +169,7 @@ async def _walk_pysnmp(host: str, community: str, oid: str) -> list[tuple[str, s
     rows: list[tuple[str, str]] = []
     async for error_indication, error_status, error_index, var_binds in bulk_walk_cmd(
         engine,
-        CommunityData(community, mpModel=1),
+        _v3_user(),
         target,
         ContextData(),
         0,
@@ -161,24 +187,32 @@ async def _walk_pysnmp(host: str, community: str, oid: str) -> list[tuple[str, s
     return rows
 
 
-async def _walk_many_pysnmp(
-    host: str, community: str, oids: list[str]
-) -> list[list[tuple[str, str]] | Exception]:
+async def _walk_many_pysnmp(host: str, oids: list[str]) -> list[list[tuple[str, str]] | Exception]:
     async def one(oid: str):
-        return await _walk_pysnmp(host, community, oid)
+        return await _walk_pysnmp(host, oid)
 
     return list(await asyncio.gather(*(one(oid) for oid in oids), return_exceptions=True))
 
 
-def _walk_cli(host: str, community: str, oid: str) -> list[tuple[str, str]]:
+def _walk_cli(host: str, oid: str) -> list[tuple[str, str]]:
     if not shutil.which("snmpwalk"):
         raise RuntimeError("系统未安装 snmpwalk")
     command = [
         "snmpwalk",
         "-On",
-        "-v2c",
-        "-c",
-        community,
+        "-v3",
+        "-l",
+        "authPriv",
+        "-u",
+        SNMPV3_USER,
+        "-a",
+        SNMPV3_AUTH_PROTOCOL.upper(),
+        "-A",
+        SNMPV3_AUTH_PASSWORD,
+        "-x",
+        "AES" if SNMPV3_PRIV_PROTOCOL.upper() in {"AES", "AES128"} else SNMPV3_PRIV_PROTOCOL.upper(),
+        "-X",
+        SNMPV3_PRIV_PASSWORD,
         "-t",
         str(SNMP_TIMEOUT),
         "-r",
@@ -199,25 +233,23 @@ def _walk_cli(host: str, community: str, oid: str) -> list[tuple[str, str]]:
     return parse_snmpwalk(process.stdout)
 
 
-def walk_oids_tolerant(
-    host: str, community: str, oids: list[str]
-) -> dict[str, list[tuple[str, str]] | Exception]:
+def walk_oids_tolerant(host: str, oids: list[str]) -> dict[str, list[tuple[str, str]] | Exception]:
     backend = _resolve_backend()
     if backend == "pysnmp":
-        results = asyncio.run(_walk_many_pysnmp(host, community, oids))
+        results = asyncio.run(_walk_many_pysnmp(host, oids))
         return dict(zip(oids, results))
 
     result_map: dict[str, list[tuple[str, str]] | Exception] = {}
     for oid in oids:
         try:
-            result_map[oid] = _walk_cli(host, community, oid)
+            result_map[oid] = _walk_cli(host, oid)
         except Exception as exc:  # noqa: BLE001
             result_map[oid] = exc
     return result_map
 
 
-def collect_switch_arp(host: str, community: str) -> list[dict[str, Any]]:
-    data = walk_oids_tolerant(host, community, [OID_ARP, OID_IF_DESCR])
+def collect_switch_arp(host: str) -> list[dict[str, Any]]:
+    data = walk_oids_tolerant(host, [OID_ARP, OID_IF_DESCR])
     arp_entries = data.get(OID_ARP)
     if isinstance(arp_entries, Exception):
         raise RuntimeError(f"ARP 表采集失败: {arp_entries}")
@@ -259,14 +291,14 @@ def collect_switch_arp(host: str, community: str) -> list[dict[str, Any]]:
     return rows
 
 
-def collect_switch_fdb(host: str, community: str) -> list[dict[str, Any]]:
+def collect_switch_fdb(host: str) -> list[dict[str, Any]]:
     data = walk_oids_tolerant(
-        host, community, [OID_FDB_Q_BRIDGE, OID_BASE_PORT_IF, OID_IF_DESCR, OID_IF_NAME]
+        host, [OID_FDB_Q_BRIDGE, OID_BASE_PORT_IF, OID_IF_DESCR, OID_IF_NAME]
     )
     fdb_entries = data.get(OID_FDB_Q_BRIDGE)
     fdb_kind = "q"
     if isinstance(fdb_entries, Exception) or not fdb_entries:
-        classic = walk_oids_tolerant(host, community, [OID_FDB_CLASSIC])
+        classic = walk_oids_tolerant(host, [OID_FDB_CLASSIC])
         fdb_entries = classic.get(OID_FDB_CLASSIC)
         fdb_kind = "classic"
     if isinstance(fdb_entries, Exception):
@@ -372,7 +404,6 @@ def collect_switch_fdb(host: str, community: str) -> list[dict[str, Any]]:
 
 def collect_switch_data(switch: dict[str, Any], kind: str) -> dict[str, Any]:
     host = switch["ip"]
-    community = switch.get("snmp_community") or "public"
     role = switch.get("role") or "both"
     arp_rows: list[dict[str, Any]] = []
     mac_rows: list[dict[str, Any]] = []
@@ -381,9 +412,9 @@ def collect_switch_data(switch: dict[str, Any], kind: str) -> dict[str, Any]:
     do_mac = kind in {"all", "mac"} and role in {"both", "access"}
 
     if do_arp:
-        arp_rows = collect_switch_arp(host, community)
+        arp_rows = collect_switch_arp(host)
     if do_mac:
-        mac_rows = collect_switch_fdb(host, community)
+        mac_rows = collect_switch_fdb(host)
 
     return {
         "switch": switch.get("name", host),

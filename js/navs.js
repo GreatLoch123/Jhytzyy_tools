@@ -18,6 +18,8 @@
       render();
     });
     document.getElementById("addNavBtn").addEventListener("click", () => openForm());
+    document.getElementById("importNavBtn").addEventListener("click", openImport);
+    document.getElementById("exportNavBtn").addEventListener("click", exportLinks);
     document.getElementById("navGroups").addEventListener("click", handleGroupClick);
     load();
   }
@@ -119,8 +121,66 @@
     if (button.dataset.action === "delete") deleteLink(item);
   }
 
+  function exportLinks() {
+    NetOps.downloadCsv(
+      `网址导航_${new Date().toISOString().slice(0, 10)}.csv`,
+      ["名称", "地址", "分类", "图标", "排序", "启用"],
+      items.map((item) => [item.title, item.url, item.category, item.icon, item.sort_order, item.enabled ? 1 : 0]),
+    );
+  }
+
+  function openImport() {
+    NetOps.modal.open({
+      title: "导入网址导航",
+      body: `
+        <div class="form-grid single">
+          <label><span>CSV 或 TXT 文件</span><input id="navImportFile" type="file" accept=".csv,.txt" /></label>
+          <label><span>或粘贴 CSV 文本</span><textarea id="navImportText" rows="8" placeholder="名称,地址,分类,图标,排序,启用"></textarea></label>
+        </div>
+        <p class="panel-hint">必填列：名称、地址。可选列：分类、图标、排序、启用。相同地址会更新已有网址。</p>
+      `,
+      footer:
+        '<button class="ghost-btn" data-action="cancel" type="button">取消</button>' +
+        '<button class="primary-btn" data-action="import" type="button"><i data-lucide="upload"></i><span>导入</span></button>',
+      onMount(dialog) {
+        dialog.querySelector('[data-action="cancel"]').addEventListener("click", NetOps.modal.close);
+        dialog.querySelector('[data-action="import"]').addEventListener("click", async () => {
+          const fileInput = dialog.querySelector("#navImportFile");
+          const text = dialog.querySelector("#navImportText").value.trim();
+          try {
+            let result;
+            if (fileInput.files && fileInput.files[0]) {
+              const file = fileInput.files[0];
+              result = await NetOps.api("/api/nav-links/import", {
+                method: "POST",
+                raw: true,
+                headers: { "Content-Type": "application/octet-stream", "X-Filename": file.name },
+                body: file,
+              });
+            } else if (text) {
+              result = await NetOps.api("/api/nav-links/import", {
+                method: "POST",
+                body: JSON.stringify({ csv: text }),
+              });
+            } else {
+              NetOps.toast("请选择文件或输入 CSV 文本", "warn");
+              return;
+            }
+            NetOps.modal.close();
+            NetOps.toast(`导入完成：新增 ${result.imported ?? 0}，更新 ${result.updated ?? 0}，跳过 ${result.skipped ?? 0}`);
+            load();
+          } catch (err) {
+            NetOps.toast(err.message, "error");
+          }
+        });
+      },
+    });
+  }
+
   function openForm(item) {
-    const categories = [...new Set(items.map((entry) => entry.category).filter(Boolean))];
+    const categories = [...new Set(["常用", ...items.map((entry) => entry.category).filter(Boolean)])].sort(
+      (a, b) => a.localeCompare(b, "zh-CN"),
+    );
     NetOps.modal.open({
       title: item ? "编辑网址" : "添加网址",
       body: `
@@ -135,10 +195,16 @@
           </label>
           <label>
             <span>分类</span>
-            <input id="fCategory" type="text" list="navCategoryOptions" value="${NetOps.esc(item?.category || "常用")}" />
-            <datalist id="navCategoryOptions">
-              ${categories.map((name) => `<option value="${NetOps.esc(name)}"></option>`).join("")}
-            </datalist>
+            <div class="category-combobox">
+              <input id="fCategory" type="text" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="navCategoryOptions" autocomplete="off" value="${NetOps.esc(item?.category || "常用")}" />
+              <button class="icon-btn sm category-toggle" type="button" aria-label="展开已有分类" aria-expanded="false" aria-controls="navCategoryOptions" title="展开已有分类">
+                <i data-lucide="chevron-down"></i>
+              </button>
+              <div id="navCategoryOptions" class="category-options" role="listbox" hidden>
+                ${categories.map((name) => `<button class="category-option" type="button" role="option" data-category="${NetOps.esc(name)}">${NetOps.esc(name)}</button>`).join("")}
+                <div class="category-empty" hidden>没有匹配分类，可直接输入新分类</div>
+              </div>
+            </div>
           </label>
           <label>
             <span>图标字符</span>
@@ -159,6 +225,65 @@
         '<button class="primary-btn" data-action="save" type="button"><i data-lucide="check"></i><span>保存</span></button>',
       onMount(dialog) {
         dialog.querySelector('[data-action="cancel"]').addEventListener("click", NetOps.modal.close);
+        const categoryInput = dialog.querySelector("#fCategory");
+        const categoryPicker = dialog.querySelector(".category-combobox");
+        const categoryOptions = dialog.querySelector("#navCategoryOptions");
+        const categoryToggle = dialog.querySelector(".category-toggle");
+        const optionButtons = [...categoryOptions.querySelectorAll(".category-option")];
+        const categoryEmpty = categoryOptions.querySelector(".category-empty");
+
+        function closeCategoryOptions() {
+          categoryOptions.hidden = true;
+          categoryInput.setAttribute("aria-expanded", "false");
+          categoryToggle.setAttribute("aria-expanded", "false");
+        }
+
+        function filterCategoryOptions() {
+          const query = categoryInput.value.trim().toLocaleLowerCase("zh-CN");
+          let visibleCount = 0;
+          optionButtons.forEach((option) => {
+            const matches = option.dataset.category.toLocaleLowerCase("zh-CN").includes(query);
+            option.hidden = !matches;
+            if (matches) visibleCount += 1;
+          });
+          categoryEmpty.hidden = visibleCount > 0;
+        }
+
+        function showCategoryOptions() {
+          filterCategoryOptions();
+          categoryOptions.hidden = false;
+          categoryInput.setAttribute("aria-expanded", "true");
+          categoryToggle.setAttribute("aria-expanded", "true");
+        }
+
+        categoryToggle.addEventListener("click", () => {
+          if (categoryOptions.hidden) showCategoryOptions();
+          else closeCategoryOptions();
+        });
+        categoryInput.addEventListener("focus", showCategoryOptions);
+        categoryInput.addEventListener("input", showCategoryOptions);
+        categoryInput.addEventListener("keydown", (event) => {
+          if (event.key === "Escape") closeCategoryOptions();
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            showCategoryOptions();
+            optionButtons.find((option) => !option.hidden)?.focus();
+          }
+        });
+        categoryOptions.addEventListener("click", (event) => {
+          const option = event.target.closest(".category-option");
+          if (!option) return;
+          categoryInput.value = option.dataset.category;
+          categoryInput.focus();
+          closeCategoryOptions();
+        });
+        dialog.addEventListener("click", (event) => {
+          if (!categoryPicker.contains(event.target)) closeCategoryOptions();
+        });
+        dialog.addEventListener("focusin", (event) => {
+          if (!categoryPicker.contains(event.target)) closeCategoryOptions();
+        });
+
         dialog.querySelector('[data-action="save"]').addEventListener("click", async () => {
           const payload = {
             title: dialog.querySelector("#fTitle").value.trim(),

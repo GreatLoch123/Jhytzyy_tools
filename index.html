@@ -21,6 +21,9 @@
           <button class="nav-item active" data-view="topology" type="button">
             <i data-lucide="network"></i><span>拓扑</span>
           </button>
+          <a class="nav-item nav-link" href="./screen.html" target="_blank" rel="noopener" title="打开大屏可视化（新窗口）">
+            <i data-lucide="monitor"></i><span>大屏</span>
+          </a>
           <button class="nav-item" data-view="navs" type="button">
             <i data-lucide="book-marked"></i><span>网址导航</span>
           </button>
@@ -38,13 +41,17 @@
           <span id="collectStatus" class="collect-pill" title="最近一次采集">
             <i data-lucide="clock"></i><b>未采集</b>
           </span>
+          <div id="accountBadge" class="account-badge" hidden>
+            <span id="accountName"></span>
+            <button id="logoutBtn" class="ghost-btn sm" type="button">退出</button>
+          </div>
         </div>
       </header>
 
       <main class="app-main">
         <section id="view-topology" class="view active">
           <div class="topology-stage">
-            <div class="topbar">
+            <header class="topology-header">
               <div class="topbar-title">
                 <div class="title-line">
                   <i data-lucide="git-branch"></i>
@@ -52,59 +59,130 @@
                 </div>
                 <p id="topologyMeta">数据源：--</p>
               </div>
-              <div class="status-strip" aria-label="链路状态概览">
-                <span><b id="switchCount">0</b><small>台交换机</small></span>
-                <span><b id="linkCount">0</b><small>条链路</small></span>
-                <span class="danger"><b id="downCount">0</b><small>条断开</small></span>
-              </div>
               <div class="topbar-actions">
+                <button id="simulateBtn" class="secondary-btn simulate-btn" type="button" title="仅在当前页面模拟一条断开链路">
+                  <i data-lucide="flask-conical"></i><span>模拟断开</span>
+                </button>
                 <button id="reloadTopologyBtn" class="icon-btn" type="button" title="刷新拓扑">
                   <i data-lucide="refresh-cw"></i>
                 </button>
               </div>
-            </div>
+            </header>
 
-            <div class="workspace">
-              <aside class="side-panel" id="sidePanel">
-                <button class="side-toggle" id="sideToggle" type="button" aria-label="展开侧栏">▶</button>
-                <div class="side-content">
-                  <div class="panel-section">
-                    <h2>链路状态</h2>
-                    <div id="linkList" class="link-list"></div>
+            <section class="topology-kpis" aria-label="网络运行概览">
+              <article class="topology-kpi">
+                <span class="kpi-icon"><i data-lucide="network"></i></span>
+                <span><b id="switchCount">0</b><small>交换机</small></span>
+              </article>
+              <article class="topology-kpi">
+                <span class="kpi-icon"><i data-lucide="git-merge"></i></span>
+                <span><b id="linkCount">0</b><small>监控链路</small></span>
+              </article>
+              <article class="topology-kpi kpi-danger">
+                <span class="kpi-icon"><i data-lucide="unlink"></i></span>
+                <span><b id="downCount">0</b><small>断开链路</small></span>
+              </article>
+              <article class="topology-kpi kpi-alert">
+                <span class="kpi-icon"><i data-lucide="triangle-alert"></i></span>
+                <span><b id="alertKpi">--</b><small>未恢复告警</small></span>
+              </article>
+            </section>
+
+            <div class="topology-layout">
+              <section class="topology-card map-panel" aria-labelledby="mapPanelTitle">
+                <header class="panel-heading map-panel-heading">
+                  <div>
+                    <h2 id="mapPanelTitle">网络链路拓扑</h2>
+                    <p>异常节点高亮；下方列出断链两端设备和地址</p>
                   </div>
-                  <div class="panel-section">
-                    <h2>数据接口</h2>
-                    <div id="zabbixStatus" class="zabbix-status status-unknown">Zabbix 状态检测中…</div>
-                    <button id="simulateBtn" class="primary-btn" type="button">模拟断开</button>
+                  <div class="map-legend">
+                    <span><i class="legend-dot healthy"></i>正常</span>
+                    <span><i class="legend-dot broken"></i>断开</span>
+                    <span id="zabbixStatus" class="zabbix-status status-unknown">Zabbix 状态检测中…</span>
+                  </div>
+                </header>
+
+                <div class="map-canvas">
+                  <svg id="topologySvg" viewBox="0 0 1200 760" role="img" aria-label="交换机拓扑画布">
+                    <defs>
+                      <filter id="lineGlow" x="-40%" y="-40%" width="180%" height="180%">
+                        <feGaussianBlur stdDeviation="4" result="blur" />
+                        <feMerge>
+                          <feMergeNode in="blur" />
+                          <feMergeNode in="SourceGraphic" />
+                        </feMerge>
+                      </filter>
+                      <linearGradient id="healthyLine" x1="0%" y1="0%" x2="100%" y2="0%">
+                        <stop offset="0%" stop-color="#00d4ff" />
+                        <stop offset="50%" stop-color="#7cffc4" />
+                        <stop offset="100%" stop-color="#00d4ff" />
+                      </linearGradient>
+                      <linearGradient id="downLine" x1="0%" y1="0%" x2="100%" y2="0%">
+                        <stop offset="0%" stop-color="#ff4d6d" />
+                        <stop offset="100%" stop-color="#ffb703" />
+                      </linearGradient>
+                    </defs>
+                    <g class="grid-layer"></g>
+                    <g id="linksLayer"></g>
+                    <g id="nodesLayer"></g>
+                  </svg>
+                </div>
+
+                <section class="down-links-section" aria-labelledby="downLinksTitle">
+                  <div class="down-links-heading">
+                    <div>
+                      <h3 id="downLinksTitle">断链设备定位</h3>
+                      <p>快速确认链路两端的交换机及管理 IP</p>
+                    </div>
+                    <span id="downLinkCount" class="status-badge muted">0 条异常</span>
+                  </div>
+                  <div id="linkList" class="link-list" aria-live="polite"></div>
+                </section>
+              </section>
+
+              <aside class="topology-card alert-panel" aria-labelledby="alertPanelTitle">
+                <header class="panel-heading alert-panel-heading">
+                  <div class="alert-title-row">
+                    <span class="alert-title-icon"><i data-lucide="bell-ring"></i></span>
+                    <div>
+                      <h2 id="alertPanelTitle">Zabbix 实时告警</h2>
+                      <p>未恢复问题</p>
+                    </div>
+                  </div>
+                  <button id="reloadAlertsBtn" class="icon-btn alert-refresh-btn" type="button" title="刷新告警" aria-label="刷新告警">
+                    <i data-lucide="refresh-cw"></i>
+                  </button>
+                </header>
+                <div class="alert-summary-row">
+                  <span id="alertCount" class="status-badge muted">读取中</span>
+                  <span id="alertUpdated" class="alert-updated">更新时间：--</span>
+                </div>
+                <div class="alert-filter-tabs" role="group" aria-label="告警筛选">
+                  <button id="alertFilterAll" class="alert-filter-btn active" data-filter="all" type="button" aria-pressed="true" disabled>
+                    全部 <span id="allAlertCount">0</span>
+                  </button>
+                  <button id="alertFilterDisaster" class="alert-filter-btn" data-filter="disaster" type="button" aria-pressed="false" disabled>
+                    仅灾难 <span id="disasterFilterCount">0</span>
+                  </button>
+                </div>
+                <section id="catastropheSection" class="catastrophe-section" aria-label="灾难级告警" hidden>
+                  <div class="catastrophe-heading">
+                    <strong><i data-lucide="triangle-alert"></i>灾难告警</strong>
+                    <span id="disasterCount" class="disaster-count">0</span>
+                  </div>
+                  <div id="catastropheAlerts" class="catastrophe-list"></div>
+                </section>
+                <div id="alertViewport" class="alert-viewport" aria-label="Zabbix 告警列表" tabindex="0">
+                  <div id="zabbixAlerts" class="zabbix-alert-list" aria-live="polite" aria-atomic="false">
+                    <div class="alert-group">
+                      <div class="empty-state small">正在读取告警…</div>
+                    </div>
                   </div>
                 </div>
+                <footer class="alert-panel-footer">
+                  <span class="live-indicator"></span>只读展示
+                </footer>
               </aside>
-
-              <section class="canvas-panel">
-                <svg id="topologySvg" viewBox="0 0 1200 760" role="img" aria-label="交换机拓扑画布">
-                  <defs>
-                    <filter id="lineGlow" x="-40%" y="-40%" width="180%" height="180%">
-                      <feGaussianBlur stdDeviation="4" result="blur" />
-                      <feMerge>
-                        <feMergeNode in="blur" />
-                        <feMergeNode in="SourceGraphic" />
-                      </feMerge>
-                    </filter>
-                    <linearGradient id="healthyLine" x1="0%" y1="0%" x2="100%" y2="0%">
-                      <stop offset="0%" stop-color="#00d4ff" />
-                      <stop offset="50%" stop-color="#7cffc4" />
-                      <stop offset="100%" stop-color="#00d4ff" />
-                    </linearGradient>
-                    <linearGradient id="downLine" x1="0%" y1="0%" x2="100%" y2="0%">
-                      <stop offset="0%" stop-color="#ff4d6d" />
-                      <stop offset="100%" stop-color="#ffb703" />
-                    </linearGradient>
-                  </defs>
-                  <g class="grid-layer"></g>
-                  <g id="linksLayer"></g>
-                  <g id="nodesLayer"></g>
-                </svg>
-              </section>
             </div>
           </div>
         </section>
@@ -123,6 +201,12 @@
               <select id="navCategoryFilter" class="select-input" aria-label="分类筛选">
                 <option value="">全部分类</option>
               </select>
+              <button id="importNavBtn" class="secondary-btn" type="button">
+                <i data-lucide="upload"></i><span>导入</span>
+              </button>
+              <button id="exportNavBtn" class="secondary-btn" type="button">
+                <i data-lucide="download"></i><span>导出</span>
+              </button>
               <button id="addNavBtn" class="primary-btn" type="button">
                 <i data-lucide="plus"></i><span>添加网址</span>
               </button>
@@ -190,12 +274,7 @@
           <div class="view-header">
             <div class="view-heading">
               <h2>远程端口检测</h2>
-              <p id="remoteCount">0 种远程方式</p>
-            </div>
-            <div class="view-tools">
-              <button id="addRemoteBtn" class="primary-btn" type="button">
-                <i data-lucide="plus"></i><span>维护远程方式</span>
-              </button>
+              <p>检测目标主机的远程服务端口</p>
             </div>
           </div>
           <div class="panel" id="portTestPanel">
@@ -222,12 +301,13 @@
               </div>
             </div>
             <div id="portPresets" class="port-chips">
-              <button data-port="3389" type="button">RDP 3389</button>
-              <button data-port="22" type="button">SSH 22</button>
-              <button data-port="23" type="button">Telnet 23</button>
-              <button data-port="5900" type="button">VNC 5900</button>
-              <button data-port="443" type="button">HTTPS 443</button>
-              <button data-port="80" type="button">HTTP 80</button>
+              <div class="empty-state small">正在读取常用检测项…</div>
+            </div>
+            <div class="preset-toolbar">
+              <span id="remotePresetMeta" class="muted small-text">--</span>
+              <button id="manageRemotePresetsBtn" class="secondary-btn sm" type="button">
+                <i data-lucide="settings-2"></i><span>管理一键检测项</span>
+              </button>
             </div>
             <div class="table-panel compact">
               <table class="data-table">
@@ -246,13 +326,6 @@
               </div>
             </div>
           </div>
-          <div class="panel" id="remoteTargetsPanel">
-            <div class="panel-title">
-              <h3>远程方式维护</h3>
-              <span class="muted small-text">这里维护常用主机和默认端口，不影响手动检测</span>
-            </div>
-            <div id="remoteTargetList" class="remote-target-list"></div>
-          </div>
         </section>
 
         <section id="view-settings" class="view">
@@ -268,15 +341,29 @@
               <button id="collectMacBtn" class="secondary-btn" type="button">
                 <i data-lucide="cable"></i><span>采集 MAC</span>
               </button>
-              <button id="syncWorkbookBtn" class="secondary-btn" type="button">
-                <i data-lucide="refresh-cw"></i><span>同步 Excel</span>
-              </button>
               <button id="collectAllBtn" class="primary-btn" type="button">
                 <i data-lucide="zap"></i><span>立即全部采集</span>
               </button>
             </div>
           </div>
           <div id="collectStats" class="stat-row"></div>
+          <div id="topologyRefreshSettingsPanel" class="panel discovery-panel" hidden>
+            <div class="panel-title">
+              <h3>动态拓扑与 Zabbix 自动同步</h3>
+              <span id="topologyRefreshStatus" class="status-badge muted">每 60 秒</span>
+            </div>
+            <div class="discovery-form">
+              <label>
+                <span>自动刷新间隔（秒）</span>
+                <input id="topologyRefreshInterval" class="text-input" type="number" min="15" max="3600" step="5" value="60" />
+              </label>
+              <button id="saveTopologyRefreshBtn" class="primary-btn" type="button">
+                <i data-lucide="save"></i><span>保存同步设置</span>
+              </button>
+              <span id="topologyRefreshMeta" class="muted">动态拓扑和 Zabbix 告警每 60 秒刷新</span>
+            </div>
+            <p class="panel-hint">此间隔同时控制拓扑、Zabbix 链路状态及告警的自动刷新。允许设置 15–3600 秒；间隔越短，对 Zabbix API 的请求越频繁。</p>
+          </div>
           <div class="panel discovery-panel">
             <div class="panel-title">
               <h3>自动发现</h3>
@@ -298,23 +385,38 @@
           <div class="panel">
             <div class="panel-title">
               <h3>交换机采集清单</h3>
-              <span id="switchSummary">--</span>
+              <div class="switch-list-tools">
+                <span id="switchSummary">--</span>
+                <button id="addSwitchBtn" class="secondary-btn sm" type="button">
+                  <i data-lucide="plus"></i><span>新增交换机</span>
+                </button>
+                <button id="toggleSwitchListBtn" class="icon-btn" type="button" aria-label="展开交换机清单" aria-expanded="false" aria-controls="switchListContent" title="展开交换机清单">
+                  <i data-lucide="chevron-down"></i>
+                </button>
+              </div>
             </div>
-            <div class="table-panel">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>名称</th>
-                    <th>IP</th>
-                    <th>角色</th>
-                    <th>SNMP 团体名</th>
-                    <th>启用</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="switchTable"></tbody>
-              </table>
-              <div id="switchEmpty" class="empty-state">暂未加载交换机</div>
+            <div id="switchListContent" hidden>
+              <p class="panel-hint switch-list-hint">清单保存在数据库中，拓扑与 Zabbix 匹配均使用这里的设备信息；修改后点击对应行的保存按钮。同一层级中的上、下箭头可调整拓扑左右顺序，帮助减少连线交叉。</p>
+              <div class="table-panel">
+                <table class="data-table switch-data-table">
+                  <thead>
+                    <tr>
+                      <th>交换机名称</th>
+                      <th>IP 地址</th>
+                      <th>上联交换机 IP</th>
+                      <th>上联端口</th>
+                      <th>层级</th>
+                      <th>链路状态</th>
+                      <th>角色</th>
+                      <th>SNMP 团体名</th>
+                      <th>启用采集</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="switchTable"></tbody>
+                </table>
+                <div id="switchEmpty" class="empty-state">暂未加载交换机</div>
+              </div>
             </div>
           </div>
           <div class="panel">
@@ -343,7 +445,14 @@
             <div class="panel-title">
               <h3>端口排除清单</h3>
               <span id="portFilterSummary" class="muted">--</span>
-              <div class="panel-actions">
+              <div class="switch-list-tools">
+                <button id="togglePortFilterListBtn" class="icon-btn" type="button" aria-label="展开端口排除清单" aria-expanded="false" aria-controls="portFilterContent" title="展开端口排除清单">
+                  <i data-lucide="chevron-down"></i>
+                </button>
+              </div>
+            </div>
+            <div id="portFilterContent" hidden>
+              <div class="panel-actions port-filter-actions">
                 <button id="importPortFiltersBtn" class="secondary-btn sm" type="button">
                   <i data-lucide="upload"></i><span>导入</span>
                 </button>
@@ -357,16 +466,34 @@
                   <i data-lucide="wand-2"></i><span>自动补全</span>
                 </button>
               </div>
-            </div>
-            <p class="panel-hint">
-              上联口和连接可管理交换机的口会自动排除。这里可以手动添加其他不需要采集的端口（例如下联交换机口、级联口）。
-            </p>
-            <div class="port-filter-wrap">
-              <div class="port-filter-search">
-                <input id="portFilterSearch" type="search" placeholder="搜索交换机 IP、名称或端口" />
+              <p class="panel-hint">
+                上联口和连接可管理交换机的口会自动排除。这里可以手动添加其他不需要采集的端口（例如下联交换机口、级联口）。
+              </p>
+              <div class="port-filter-wrap">
+                <div class="port-filter-search">
+                  <input id="portFilterSearch" type="search" placeholder="搜索交换机 IP、名称或端口" />
+                </div>
+                <div id="portFilterList" class="port-filter-list"></div>
+                <div id="portFilterEmpty" class="empty-state">暂无端口排除规则</div>
               </div>
-              <div id="portFilterList" class="port-filter-list"></div>
-              <div id="portFilterEmpty" class="empty-state">暂无端口排除规则</div>
+            </div>
+          </div>
+          <div id="accountManagementPanel" class="panel" hidden>
+            <div class="panel-title">
+              <h3>账号与模块权限</h3>
+              <button id="addAccountBtn" class="primary-btn sm" type="button">
+                <i data-lucide="user-plus"></i><span>添加账号</span>
+              </button>
+            </div>
+            <p class="panel-hint">为普通账号分配可访问的模块。管理员拥有全部模块权限。</p>
+            <div class="table-panel">
+              <table class="data-table">
+                <thead>
+                  <tr><th>账号</th><th>角色</th><th>允许访问</th><th>状态</th><th>操作</th></tr>
+                </thead>
+                <tbody id="accountTable"></tbody>
+              </table>
+              <div id="accountEmpty" class="empty-state">暂无账号</div>
             </div>
           </div>
         </section>
@@ -375,6 +502,7 @@
 
     <div id="toastRoot" class="toast-root"></div>
     <div id="modalRoot"></div>
+    <div id="authGate" class="auth-gate" hidden></div>
 
     <script src="./lucide.min.js"></script>
     <script src="./js/api.js"></script>

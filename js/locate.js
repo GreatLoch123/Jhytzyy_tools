@@ -246,6 +246,7 @@
       ]);
       const arpRows = arpData.items || [];
       const macRows = macData.items || [];
+      const changeLabels = { first: "首次发现", changed: "发生变更", removed: "已移除", current: "当前绑定" };
       const table = (rows, columns) => {
         if (!rows.length) return '<div class="empty-state small">暂无历史</div>';
         return `
@@ -255,7 +256,17 @@
               ${rows
                 .map(
                   (row) =>
-                    `<tr>${columns.map((col) => `<td>${NetOps.esc(row[col.key] ?? "--")}</td>`).join("")}</tr>`,
+                    `<tr>${columns
+                      .map((col) => {
+                        const value = row[col.key];
+                        const text = col.format
+                          ? col.format(value)
+                          : value === null || value === undefined || value === ""
+                            ? "--"
+                            : value;
+                        return `<td>${NetOps.esc(text)}</td>`;
+                      })
+                      .join("")}</tr>`,
                 )
                 .join("")}
             </tbody>
@@ -270,6 +281,7 @@
             <h4>ARP 采集历史</h4>
             ${table(arpRows, [
               { key: "collected_at", label: "采集时间" },
+              { key: "change_type", label: "记录", format: (value) => changeLabels[value] || value || "--" },
               { key: "switch_name", label: "交换机" },
               { key: "switch_ip", label: "交换机 IP" },
               { key: "if_name", label: "接口" },
@@ -280,6 +292,7 @@
             <h4>MAC 接入位置历史</h4>
             ${table(macRows, [
               { key: "collected_at", label: "采集时间" },
+              { key: "change_type", label: "记录", format: (value) => changeLabels[value] || value || "--" },
               { key: "switch_name", label: "交换机" },
               { key: "switch_ip", label: "交换机 IP" },
               { key: "port_name", label: "端口" },

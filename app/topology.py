@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
 
-from .config import DEFAULT_WORKBOOK, DEFAULT_ZABBIX_URL, ZABBIX_TIMEOUT_SECONDS
+from .config import DEFAULT_ZABBIX_URL, ZABBIX_TIMEOUT_SECONDS
 
 
 NS = {
@@ -227,7 +228,6 @@ def build_topology(rows: list[SwitchRow]) -> dict[str, Any]:
                 "id": row.ip,
                 "name": row.name,
                 "ip": row.ip,
-                "snmpCommunity": row.snmp_community,
                 "level": levels[row.ip],
                 "x": round(x),
                 "y": round(y),
@@ -258,6 +258,7 @@ class ZabbixClient:
         self.url = self.normalize_url(url)
         self.token = token
         self.request_id = 0
+        self.auth_mode = "bearer"
 
     @staticmethod
     def normalize_url(url: str) -> str:
@@ -276,14 +277,42 @@ class ZabbixClient:
             "params": params or {},
             "id": self.request_id,
         }
-        if method != "apiinfo.version":
-            payload["auth"] = self.token
+        if method == "apiinfo.version":
+            body = self._post_json(payload, use_bearer=False, method=method)
+        elif self.auth_mode == "legacy":
+            body = self._post_json({**payload, "auth": self.token}, use_bearer=False, method=method)
+        else:
+            body = self._post_json(payload, use_bearer=True, method=method)
+            error = body.get("error")
+            if error and self._is_auth_error(error):
+                # Older Zabbix versions may not recognize Bearer authentication.
+                legacy_body = self._post_json(
+                    {**payload, "auth": self.token}, use_bearer=False, method=method
+                )
+                if "error" not in legacy_body:
+                    self.auth_mode = "legacy"
+                    body = legacy_body
+                elif self._is_legacy_auth_unsupported(legacy_body["error"]):
+                    raise self._api_error(error, method)
+                else:
+                    raise self._api_error(legacy_body["error"], method)
+
+        if "error" in body:
+            raise self._api_error(body["error"], method)
+        return body.get("result")
+
+    def _post_json(
+        self, payload: dict[str, Any], *, use_bearer: bool, method: str
+    ) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json-rpc"}
+        if use_bearer:
+            headers["Authorization"] = f"Bearer {self.token}"
 
         try:
             request = urllib.request.Request(
                 self.url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json-rpc"},
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(request, timeout=ZABBIX_TIMEOUT_SECONDS) as response:
@@ -294,12 +323,25 @@ class ZabbixClient:
             raise RuntimeError(f"Zabbix 网络错误 [method={method}]: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Zabbix 响应解析失败 [method={method}]: {exc}") from exc
+        if not isinstance(body, dict):
+            raise RuntimeError("Zabbix 响应格式无效")
+        return body
 
-        if "error" in body:
-            code = body["error"].get("code", "")
-            message = body["error"].get("data") or body["error"].get("message") or "未知错误"
-            raise RuntimeError(f"Zabbix API 错误 [method={method}, code={code}]: {message}")
-        return body.get("result")
+    @staticmethod
+    def _is_auth_error(error: dict[str, Any]) -> bool:
+        message = " ".join(str(error.get(key, "")) for key in ("message", "data")).lower()
+        return any(marker in message for marker in ("not authorized", "not authorised", "authentication required"))
+
+    @staticmethod
+    def _is_legacy_auth_unsupported(error: dict[str, Any]) -> bool:
+        message = " ".join(str(error.get(key, "")) for key in ("message", "data")).lower()
+        return "unexpected parameter \"auth\"" in message or "unexpected parameter 'auth'" in message
+
+    @staticmethod
+    def _api_error(error: dict[str, Any], method: str) -> RuntimeError:
+        code = error.get("code", "")
+        message = error.get("data") or error.get("message") or "未知错误"
+        return RuntimeError(f"Zabbix API 错误 [method={method}, code={code}]: {message}")
 
     def version(self) -> str:
         return str(self.call("apiinfo.version"))
@@ -497,19 +539,50 @@ def load_zabbix_client() -> ZabbixClient | None:
     return ZabbixClient(os.getenv("ZABBIX_URL", DEFAULT_ZABBIX_URL), token)
 
 
+def load_switch_rows_from_database() -> list[SwitchRow]:
+    """拓扑及 Zabbix 诊断统一从可维护的数据库清单读取交换机。"""
+    # 延迟导入以避免 db.py（其中包含旧工作簿的一次性引导迁移）与本模块循环导入。
+    from .db import list_switches
+
+    rows: list[SwitchRow] = []
+    for item in list_switches():
+        raw_level = item.get("level")
+        try:
+            level = int(raw_level) if raw_level not in (None, "", 0, "0") else None
+        except (TypeError, ValueError):
+            level = None
+        rows.append(
+            SwitchRow(
+                name=str(item.get("name") or ""),
+                ip=str(item.get("ip") or ""),
+                uplink_ip=str(item.get("uplink_ip") or ""),
+                uplink_port=str(item.get("uplink_port") or ""),
+                snmp_community=str(item.get("snmp_community") or "public"),
+                level=level,
+                status="down" if str(item.get("status") or "up").lower() == "down" else "up",
+            )
+        )
+    return rows
+
+
 def enrich_topology_from_zabbix(
     topology: dict[str, Any],
     rows: list[SwitchRow],
     client: ZabbixClient | None,
+    *,
+    hosts_by_ip: dict[str, dict[str, Any]] | None = None,
+    items_by_host: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     if client is None:
-        topology["meta"]["collector"] = "static-xlsx"
+        topology["meta"]["collector"] = "static-database"
         topology["meta"]["zabbix"] = {"enabled": False, "reason": "ZABBIX_TOKEN 未设置"}
         return topology
 
     try:
-        hosts_by_ip = client.get_hosts_by_ip([row.ip for row in rows])
-        items_by_host = get_host_items(client, [host["hostid"] for host in hosts_by_ip.values()])
+        if hosts_by_ip is None:
+            hosts_by_ip = client.get_hosts_by_ip([row.ip for row in rows])
+        if items_by_host is None:
+            items_by_host = get_host_items(client, [host["hostid"] for host in hosts_by_ip.values()])
         rows_by_ip = {row.ip: row for row in rows}
 
         for switch in topology["switches"]:
@@ -579,31 +652,31 @@ def enrich_topology_from_zabbix(
                 else None,
             }
 
-        topology["meta"]["collector"] = "xlsx+zabbix"
+        topology["meta"]["collector"] = "database+zabbix"
         topology["meta"]["zabbix"] = {
             "enabled": True,
             "url": client.url.replace("/api_jsonrpc.php", ""),
             "matchedHosts": len(hosts_by_ip),
         }
     except Exception as exc:  # noqa: BLE001
-        topology["meta"]["collector"] = "static-xlsx"
+        topology["meta"]["collector"] = "static-database"
         topology["meta"]["zabbix"] = {"enabled": False, "error": str(exc)}
     return topology
 
 
-def load_topology(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]:
-    rows = parse_switch_rows(workbook)
+def load_topology() -> dict[str, Any]:
+    rows = load_switch_rows_from_database()
     topology = build_topology(rows)
     topology["meta"] = {
-        "source": workbook.name,
+        "source": "database",
         "switchCount": len(topology["switches"]),
         "linkCount": len(topology["links"]),
-        "collector": "static-xlsx",
+        "collector": "static-database",
     }
     return enrich_topology_from_zabbix(topology, rows, load_zabbix_client())
 
 
-def test_zabbix_connection(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]:
+def test_zabbix_connection() -> dict[str, Any]:
     client = load_zabbix_client()
     if client is None:
         return {"enabled": False, "reason": "ZABBIX_TOKEN 未设置"}
@@ -611,7 +684,7 @@ def test_zabbix_connection(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]:
     result: dict[str, Any] = {
         "enabled": True,
         "url": client.url,
-        "tokenPreview": client.token[:8] + "..." if len(client.token) > 8 else "(空?)",
+        "tokenConfigured": True,
     }
 
     try:
@@ -621,7 +694,7 @@ def test_zabbix_connection(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]:
         result["versionError"] = str(exc)
         return result
 
-    rows = parse_switch_rows(workbook)
+    rows = load_switch_rows_from_database()
     ips = [row.ip for row in rows]
     try:
         hosts_by_ip = client.get_hosts_by_ip(ips)
@@ -635,8 +708,64 @@ def test_zabbix_connection(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]:
     return result
 
 
-def load_zabbix_diagnostics(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]:
-    rows = parse_switch_rows(workbook)
+def load_zabbix_alerts() -> dict[str, Any]:
+    client = load_zabbix_client()
+    if client is None:
+        return {"enabled": False, "alerts": [], "error": "未设置 ZABBIX_TOKEN"}
+
+    try:
+        problems = client.call(
+            "problem.get",
+            {
+                "output": ["eventid", "objectid", "clock", "name", "severity", "acknowledged"],
+                "source": 0,
+                "object": 0,
+                "recent": False,
+                "sortfield": "eventid",
+                "sortorder": "DESC",
+            },
+        ) or []
+        trigger_ids = list(dict.fromkeys(str(item.get("objectid", "")) for item in problems if item.get("objectid")))
+        triggers = client.call(
+            "trigger.get",
+            {
+                "output": ["triggerid", "description", "priority"],
+                "triggerids": trigger_ids,
+                "expandDescription": True,
+                "selectHosts": ["hostid", "name", "host"],
+            },
+        ) if trigger_ids else []
+        trigger_map = {str(item["triggerid"]): item for item in (triggers or [])}
+
+        alerts = []
+        for problem in problems:
+            trigger = trigger_map.get(str(problem.get("objectid", "")), {})
+            hosts = trigger.get("hosts") or []
+            timestamp = 0
+            try:
+                timestamp = int(problem.get("clock") or 0)
+                occurred_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
+            except (TypeError, ValueError, OSError):
+                occurred_at = ""
+            alerts.append(
+                {
+                    "eventid": str(problem.get("eventid", "")),
+                    "triggerid": str(problem.get("objectid", "")),
+                    "name": problem.get("name") or trigger.get("description") or "未命名告警",
+                    "severity": int(problem.get("severity") or trigger.get("priority") or 0),
+                    "acknowledged": str(problem.get("acknowledged", "0")) == "1",
+                    "clock": timestamp,
+                    "occurred_at": occurred_at,
+                    "hosts": [host.get("name") or host.get("host") or "" for host in hosts],
+                }
+            )
+        return {"enabled": True, "alerts": alerts, "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    except Exception as exc:  # noqa: BLE001
+        return {"enabled": True, "alerts": [], "error": str(exc)}
+
+
+def load_zabbix_diagnostics() -> dict[str, Any]:
+    rows = load_switch_rows_from_database()
     client = load_zabbix_client()
     if client is None:
         return {"enabled": False, "reason": "ZABBIX_TOKEN 未设置"}
@@ -654,7 +783,7 @@ def load_zabbix_diagnostics(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]
     if not hosts_by_ip:
         return {
             "enabled": False,
-            "error": "Zabbix 中未找到表格中任何交换机的 IP 匹配",
+            "error": "Zabbix 中未找到交换机清单中任何设备的 IP 匹配",
             "url": client.url,
             "version": version,
             "switchCount": len(rows),

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+from urllib.parse import urlsplit
 
 from .config import DB_PATH, DEFAULT_WORKBOOK, DEFAULT_COLLECT_TIME, SNAPSHOT_RETENTION_DAYS
 from .topology import parse_switch_rows, read_workbook_rows
@@ -25,6 +26,8 @@ CREATE TABLE IF NOT EXISTS switches (
   snmp_community TEXT DEFAULT 'public',
   role TEXT DEFAULT 'both',
   level INTEGER DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'up',
   enabled INTEGER DEFAULT 1,
   updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
@@ -160,6 +163,40 @@ CREATE TABLE IF NOT EXISTS remote_targets (
   updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
+CREATE TABLE IF NOT EXISTS remote_presets (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS user_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  password_hash TEXT NOT NULL,
+  is_admin INTEGER NOT NULL DEFAULT 0,
+  permissions TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  csrf_token TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS app_metadata (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS collection_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,
@@ -192,6 +229,16 @@ DEPARTMENT_ALIASES = ["部门", "科室", "单位", "department"]
 LOCATION_ALIASES = ["位置", "地点", "安装位置", "楼层", "location", "场所"]
 DEVICE_ALIASES = ["设备类型", "设备", "类型", "device", "devicetype"]
 NOTE_ALIASES = ["备注", "说明", "note", "注释", "用途"]
+REMOTE_PRESET_DEFAULTS = [
+    ("RDP 远程桌面", 3389, 1),
+    ("SSH", 22, 2),
+    ("Telnet", 23, 3),
+    ("VNC", 5900, 4),
+    ("Radmin", 3899, 5),
+    ("群思软件", 9182, 6),
+    ("HTTPS 网页管理", 443, 7),
+    ("HTTP 网页管理", 80, 8),
+]
 
 
 @contextmanager
@@ -221,6 +268,13 @@ def init_db() -> None:
         ]
         if "change_count" not in run_columns:
             conn.execute("ALTER TABLE collection_runs ADD COLUMN change_count INTEGER DEFAULT 0")
+        switch_columns = [
+            row["name"] for row in conn.execute("PRAGMA table_info(switches)").fetchall()
+        ]
+        if "status" not in switch_columns:
+            conn.execute("ALTER TABLE switches ADD COLUMN status TEXT NOT NULL DEFAULT 'up'")
+        if "sort_order" not in switch_columns:
+            conn.execute("ALTER TABLE switches ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
         for table in ("arp_snapshots", "mac_snapshots"):
             columns = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
             if "run_id" not in columns:
@@ -474,6 +528,40 @@ def update_discovery_settings(data: dict[str, Any]) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM discovery_settings WHERE id=1").fetchone()
         conn.commit()
         return row_to_dict(row) or {}
+
+
+def get_topology_refresh_settings() -> dict[str, int]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT value FROM app_metadata WHERE key='topology_refresh_interval_seconds'"
+        ).fetchone()
+    try:
+        interval = int(row["value"]) if row else 60
+    except (TypeError, ValueError):
+        interval = 60
+    if not 15 <= interval <= 3600:
+        interval = 60
+    return {"interval_seconds": interval}
+
+
+def update_topology_refresh_settings(data: dict[str, Any]) -> dict[str, int]:
+    try:
+        interval = int(data.get("interval_seconds", 60))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("自动刷新间隔必须是整数秒") from exc
+    if not 15 <= interval <= 3600:
+        raise ValueError("自动刷新间隔需在 15 到 3600 秒之间")
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO app_metadata (key, value)
+            VALUES ('topology_refresh_interval_seconds', ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+            """,
+            (str(interval),),
+        )
+        conn.commit()
+    return {"interval_seconds": interval}
 
 
 def mark_discovery_started() -> None:
@@ -828,16 +916,23 @@ def list_nav_links() -> list[dict[str, Any]]:
 
 
 def upsert_nav_link(data: dict[str, Any], link_id: int | None = None) -> dict[str, Any]:
+    try:
+        sort_order = int(data.get("sort_order") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("排序必须是整数") from exc
     fields = {
         "title": str(data.get("title", "")).strip(),
         "url": str(data.get("url", "")).strip(),
         "category": str(data.get("category", "常用")).strip() or "常用",
         "icon": str(data.get("icon", "")).strip(),
-        "sort_order": int(data.get("sort_order") or 0),
+        "sort_order": sort_order,
         "enabled": 1 if data.get("enabled", True) in (True, 1, "1", "true") else 0,
     }
     if not fields["title"] or not fields["url"]:
         raise ValueError("名称和地址不能为空")
+    parsed_url = urlsplit(fields["url"])
+    if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
+        raise ValueError("网址只支持 http:// 或 https:// 地址")
     with connect() as conn:
         if link_id is not None:
             conn.execute(
@@ -868,6 +963,70 @@ def delete_nav_link(link_id: int) -> bool:
         cursor = conn.execute("DELETE FROM nav_links WHERE id=?", (link_id,))
         conn.commit()
         return cursor.rowcount > 0
+
+
+def import_nav_links_csv_text(text: str) -> dict[str, int]:
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    if not reader.fieldnames:
+        raise ValueError("CSV 文件缺少表头")
+    normalized_headers = {re.sub(r"\s+", "", str(name or "")).lower() for name in reader.fieldnames}
+    title_headers = {"名称", "标题", "title", "name"}
+    url_headers = {"地址", "网址", "链接", "url"}
+    if not normalized_headers.intersection(title_headers) or not normalized_headers.intersection(url_headers):
+        raise ValueError("CSV 表头至少需要“名称”和“地址”列")
+
+    def value(row: dict[str, Any], aliases: tuple[str, ...], default: str = "") -> str:
+        normalized = {re.sub(r"\s+", "", str(key or "")).lower(): val for key, val in row.items()}
+        for alias in aliases:
+            found = normalized.get(re.sub(r"\s+", "", alias).lower())
+            if found is not None:
+                return str(found).strip() if found is not None else default
+        return default
+
+    imported = updated = skipped = 0
+    existing_ids = {item["url"]: item["id"] for item in list_nav_links()}
+    for row in reader:
+        title = value(row, ("名称", "标题", "title", "name"))
+        url = value(row, ("地址", "网址", "链接", "url"))
+        if not title or not url:
+            skipped += 1
+            continue
+        raw_enabled = value(row, ("启用", "enabled"), "1").lower()
+        enabled = raw_enabled not in {"0", "false", "no", "否", "停用", "disabled"}
+        payload = {
+            "title": title,
+            "url": url,
+            "category": value(row, ("分类", "category"), "常用") or "常用",
+            "icon": value(row, ("图标", "icon")),
+            "sort_order": value(row, ("排序", "sort_order", "sort"), "0") or "0",
+            "enabled": enabled,
+        }
+        existing_id = existing_ids.get(url)
+        try:
+            item = upsert_nav_link(payload, existing_id)
+        except ValueError:
+            skipped += 1
+            continue
+        if existing_id is None:
+            imported += 1
+            existing_ids[url] = item["id"]
+        else:
+            updated += 1
+    return {"imported": imported, "updated": updated, "skipped": skipped}
+
+
+def import_nav_links_file(filename: str, content: bytes) -> dict[str, int]:
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".csv", ".txt"}:
+        raise ValueError("网址导航仅支持 CSV 或 TXT 文件")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        try:
+            text = content.decode("gb18030")
+        except UnicodeDecodeError as exc:
+            raise ValueError("文件编码无法识别，请另存为 UTF-8 CSV") from exc
+    return import_nav_links_csv_text(text)
 
 
 def seed_defaults() -> None:
@@ -904,34 +1063,95 @@ def seed_defaults() -> None:
             )
             conn.commit()
 
+        preset_seeded = conn.execute(
+            "SELECT 1 FROM app_metadata WHERE key='remote_presets_seeded'"
+        ).fetchone()
+        if not preset_seeded:
+            count = conn.execute("SELECT COUNT(*) AS c FROM remote_presets").fetchone()["c"]
+            if count == 0:
+                conn.executemany(
+                    "INSERT INTO remote_presets (name, port, sort_order) VALUES (?, ?, ?)",
+                    REMOTE_PRESET_DEFAULTS,
+                )
+            conn.execute(
+                "INSERT INTO app_metadata (key, value) VALUES ('remote_presets_seeded', '1')"
+            )
 
-def sync_switches_from_workbook(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]:
-    rows = parse_switch_rows(workbook)
-    added = 0
-    updated = 0
+
+def bootstrap_switches_from_workbook(workbook: Path = DEFAULT_WORKBOOK) -> dict[str, Any]:
+    """仅在交换机表为空时，从旧工作簿初始化一次；已有清单永不被覆盖。"""
+    migration_key = "switch_inventory_bootstrap_v1"
     with connect() as conn:
+        marker = conn.execute(
+            "SELECT value FROM app_metadata WHERE key=?", (migration_key,)
+        ).fetchone()
+        if marker:
+            return {"initialized": False, "reason": "already_initialized", "total": 0}
+
+        existing_count = int(conn.execute("SELECT COUNT(*) FROM switches").fetchone()[0])
+        if existing_count:
+            # 旧版本启动时已经把 Excel 内容同步进了数据库；将现有清单视为权威，
+            # 避免之后每次启动又把管理员维护过的值覆盖回工作簿内容。
+            conn.execute(
+                "INSERT INTO app_metadata (key, value) VALUES (?, ?)",
+                (migration_key, "existing_database_preserved"),
+            )
+            return {
+                "initialized": False,
+                "reason": "existing_database_preserved",
+                "total": existing_count,
+            }
+
+    # 工作簿不可用或为空时不阻止服务启动、不写迁移标记；管理员仍可直接在网页建档。
+    try:
+        rows = parse_switch_rows(workbook)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "initialized": False,
+            "reason": "workbook_unavailable",
+            "error": str(exc),
+            "total": 0,
+        }
+    if not rows:
+        return {"initialized": False, "reason": "workbook_empty", "total": 0}
+
+    added = 0
+    with connect() as conn:
+        # 再次检查，避免并发启动时覆盖另一进程刚写入的交换机清单。
+        existing_count = int(conn.execute("SELECT COUNT(*) FROM switches").fetchone()[0])
+        if existing_count:
+            conn.execute(
+                "INSERT OR IGNORE INTO app_metadata (key, value) VALUES (?, ?)",
+                (migration_key, "existing_database_preserved"),
+            )
+            return {
+                "initialized": False,
+                "reason": "existing_database_preserved",
+                "total": existing_count,
+            }
         for row in rows:
-            existing = conn.execute("SELECT * FROM switches WHERE ip=?", (row.ip,)).fetchone()
-            if existing:
-                conn.execute(
-                    """
-                    UPDATE switches SET name=?, uplink_ip=?, uplink_port=?, snmp_community=?, level=?,
-                    updated_at=datetime('now','localtime') WHERE id=?
-                    """,
-                    (row.name, row.uplink_ip, row.uplink_port, row.snmp_community, row.level, existing["id"]),
-                )
-                updated += 1
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO switches (name, ip, uplink_ip, uplink_port, snmp_community, level)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (row.name, row.ip, row.uplink_ip, row.uplink_port, row.snmp_community, row.level),
-                )
-                added += 1
-        conn.commit()
-    return {"total": len(rows), "added": added, "updated": updated}
+            conn.execute(
+                """
+                INSERT INTO switches
+                    (name, ip, uplink_ip, uplink_port, snmp_community, level, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row.name,
+                    row.ip,
+                    row.uplink_ip,
+                    row.uplink_port,
+                    row.snmp_community or "public",
+                    row.level or 0,
+                    row.status,
+                ),
+            )
+            added += 1
+        conn.execute(
+            "INSERT INTO app_metadata (key, value) VALUES (?, ?)",
+            (migration_key, "imported_from_workbook"),
+        )
+    return {"initialized": True, "reason": "imported_from_workbook", "total": added}
 
 
 def normalize_filter_port(value: str) -> str:
@@ -1080,32 +1300,154 @@ def filtered_port_map() -> dict[str, set[str]]:
 
 def list_switches() -> list[dict[str, Any]]:
     with connect() as conn:
-        rows = conn.execute("SELECT * FROM switches ORDER BY level, name").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM switches ORDER BY level, sort_order, name, id"
+        ).fetchall()
         return [row_to_dict(row) for row in rows]
 
 
-def update_switch(switch_id: int, data: dict[str, Any]) -> dict[str, Any]:
-    fields = {
-        "snmp_community": str(data.get("snmp_community", "")).strip() or "public",
-        "role": str(data.get("role", "both")).strip() or "both",
-        "enabled": 1 if data.get("enabled", True) in (True, 1, "1", "true") else 0,
+def create_switch(data: dict[str, Any]) -> dict[str, Any]:
+    fields = _validated_switch_fields(data, partial=False)
+    try:
+        with connect() as conn:
+            sort_order = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM switches WHERE level=?",
+                (fields["level"],),
+            ).fetchone()[0]
+            cursor = conn.execute(
+                """
+                INSERT INTO switches
+                    (name, ip, uplink_ip, uplink_port, snmp_community, role, level, sort_order, status, enabled)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                tuple(
+                    fields[key]
+                    for key in (
+                        "name", "ip", "uplink_ip", "uplink_port", "snmp_community",
+                        "role", "level",
+                    )
+                ) + (sort_order, fields["status"], fields["enabled"]),
+            )
+            row = conn.execute("SELECT * FROM switches WHERE id=?", (cursor.lastrowid,)).fetchone()
+            return row_to_dict(row) or {}
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("交换机 IP 已存在") from exc
+
+
+def _validated_switch_fields(data: dict[str, Any], *, partial: bool) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    allowed = {
+        "name": lambda value: str(value or "").strip(),
+        "ip": lambda value: str(value or "").strip(),
+        "uplink_ip": lambda value: str(value or "").strip(),
+        "uplink_port": lambda value: str(value or "").strip(),
+        "snmp_community": lambda value: str(value or "").strip() or "public",
+        "role": lambda value: str(value or "both").strip() or "both",
+        "status": lambda value: str(value or "up").strip().lower() or "up",
     }
-    if fields["role"] not in {"core", "access", "both"}:
+    for key, normalizer in allowed.items():
+        if key in data or not partial:
+            fields[key] = normalizer(data.get(key))
+    if "level" in data or not partial:
+        try:
+            fields["level"] = int(data.get("level") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("层级必须是整数") from exc
+        if not 0 <= fields["level"] <= 99:
+            raise ValueError("层级范围必须为 0 到 99")
+    if "enabled" in data or not partial:
+        fields["enabled"] = 1 if data.get("enabled", True) in (True, 1, "1", "true") else 0
+
+    if "name" in fields and not fields["name"]:
+        raise ValueError("交换机名称不能为空")
+    if "ip" in fields:
+        try:
+            ipaddress.ip_address(fields["ip"])
+        except ValueError as exc:
+            raise ValueError("交换机 IP 地址无效") from exc
+    if fields.get("uplink_ip"):
+        try:
+            ipaddress.ip_address(fields["uplink_ip"])
+        except ValueError as exc:
+            raise ValueError("上联交换机 IP 地址无效") from exc
+    if "role" in fields and fields["role"] not in {"core", "access", "both"}:
         raise ValueError("角色只能是核心、接入或全部")
+    if "status" in fields and fields["status"] not in {"up", "down"}:
+        raise ValueError("链路状态只能是正常或断开")
+    return fields
+
+
+def update_switch(switch_id: int, data: dict[str, Any]) -> dict[str, Any]:
+    fields = _validated_switch_fields(data, partial=True)
+    if not fields:
+        raise ValueError("没有可更新的交换机字段")
+    try:
+        with connect() as conn:
+            existing = conn.execute(
+                "SELECT ip, level FROM switches WHERE id=?", (switch_id,)
+            ).fetchone()
+            if existing is None:
+                raise ValueError("交换机不存在")
+            old_ip = existing["ip"]
+            assignments = ", ".join(f"{key}=?" for key in fields)
+            conn.execute(
+                f"UPDATE switches SET {assignments}, updated_at=datetime('now','localtime') WHERE id=?",
+                (*fields.values(), switch_id),
+            )
+            new_level = fields.get("level", existing["level"])
+            if new_level != existing["level"]:
+                sort_order = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM switches WHERE level=? AND id!=?",
+                    (new_level, switch_id),
+                ).fetchone()[0]
+                conn.execute("UPDATE switches SET sort_order=? WHERE id=?", (sort_order, switch_id))
+            new_ip = fields.get("ip", old_ip)
+            if new_ip != old_ip:
+                conn.execute(
+                    "UPDATE switch_port_filters SET switch_ip=? WHERE switch_ip=?",
+                    (new_ip, old_ip),
+                )
+            row = conn.execute("SELECT * FROM switches WHERE id=?", (switch_id,)).fetchone()
+            return row_to_dict(row) or {}
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("交换机 IP 已存在，或端口排除规则无法随 IP 一起迁移") from exc
+
+
+def reorder_switches(switch_ids: Any) -> dict[str, Any]:
+    """持久化同一拓扑层级中的左右排列顺序。"""
+    if not isinstance(switch_ids, list) or not switch_ids:
+        raise ValueError("交换机排序列表不能为空")
+    try:
+        ids = [int(value) for value in switch_ids]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("交换机排序列表无效") from exc
+    if any(isinstance(value, bool) for value in switch_ids) or any(value <= 0 for value in ids):
+        raise ValueError("交换机排序列表无效")
+    if len(set(ids)) != len(ids):
+        raise ValueError("交换机排序列表不能包含重复设备")
+
+    placeholders = ",".join("?" for _ in ids)
     with connect() as conn:
-        conn.execute(
-            """
-            UPDATE switches SET snmp_community=?, role=?, enabled=?, updated_at=datetime('now','localtime')
-            WHERE id=?
-            """,
-            (fields["snmp_community"], fields["role"], fields["enabled"], switch_id),
+        rows = conn.execute(
+            f"SELECT id, level FROM switches WHERE id IN ({placeholders})", ids
+        ).fetchall()
+        if len(rows) != len(ids):
+            raise ValueError("交换机列表已发生变化，请刷新后重试")
+        levels = {row["level"] for row in rows}
+        if len(levels) != 1:
+            raise ValueError("只能调整同一拓扑层级内的交换机顺序")
+        level = next(iter(levels))
+        level_ids = {
+            row["id"]
+            for row in conn.execute("SELECT id FROM switches WHERE level=?", (level,)).fetchall()
+        }
+        if set(ids) != level_ids:
+            raise ValueError("排序必须包含该层级的全部交换机，请刷新后重试")
+        conn.executemany(
+            "UPDATE switches SET sort_order=?, updated_at=datetime('now','localtime') WHERE id=?",
+            [(index, switch_id) for index, switch_id in enumerate(ids)],
         )
-        row = conn.execute("SELECT * FROM switches WHERE id=?", (switch_id,)).fetchone()
-        conn.commit()
-        result = row_to_dict(row)
-        if result is None:
-            raise ValueError("交换机不存在")
-        return result
+    return {"items": list_switches()}
 
 
 def delete_switch(switch_id: int) -> bool:
@@ -1174,6 +1516,52 @@ def delete_remote_target(target_id: int) -> bool:
     with connect() as conn:
         cursor = conn.execute("DELETE FROM remote_targets WHERE id=?", (target_id,))
         conn.commit()
+        return cursor.rowcount > 0
+
+
+def list_remote_presets(enabled_only: bool = False) -> list[dict[str, Any]]:
+    with connect() as conn:
+        where = "WHERE enabled=1" if enabled_only else ""
+        rows = conn.execute(
+            f"SELECT * FROM remote_presets {where} ORDER BY sort_order, id"
+        ).fetchall()
+        return [row_to_dict(row) for row in rows]
+
+
+def upsert_remote_preset(data: dict[str, Any], preset_id: int | None = None) -> dict[str, Any]:
+    name = str(data.get("name", "")).strip()
+    if not name:
+        raise ValueError("检测项名称不能为空")
+    try:
+        port = int(data.get("port"))
+        sort_order = int(data.get("sort_order") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("端口和排序必须是整数") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("端口范围必须为 1 到 65535")
+    enabled = 1 if data.get("enabled", True) in (True, 1, "1", "true") else 0
+    with connect() as conn:
+        if preset_id is not None:
+            conn.execute(
+                """UPDATE remote_presets SET name=?, port=?, sort_order=?, enabled=?,
+                updated_at=datetime('now','localtime') WHERE id=?""",
+                (name, port, sort_order, enabled, preset_id),
+            )
+            row = conn.execute("SELECT * FROM remote_presets WHERE id=?", (preset_id,)).fetchone()
+        else:
+            cursor = conn.execute(
+                "INSERT INTO remote_presets (name, port, sort_order, enabled) VALUES (?, ?, ?, ?)",
+                (name, port, sort_order, enabled),
+            )
+            row = conn.execute("SELECT * FROM remote_presets WHERE id=?", (cursor.lastrowid,)).fetchone()
+        if row is None:
+            raise ValueError("检测项不存在")
+        return row_to_dict(row) or {}
+
+
+def delete_remote_preset(preset_id: int) -> bool:
+    with connect() as conn:
+        cursor = conn.execute("DELETE FROM remote_presets WHERE id=?", (preset_id,))
         return cursor.rowcount > 0
 
 
@@ -1541,11 +1929,46 @@ def list_collection_runs(kind: str = "", limit: int = 30) -> list[dict[str, Any]
         return [row_to_dict(row) for row in rows]
 
 
-def latest_arp_by_ip() -> dict[str, dict[str, Any]]:
+VIRTUAL_PORT_PREFIXES = (
+    "VLAN-INTERFACE",
+    "VLANIF",
+    "NULL",
+    "LOOPBACK",
+    "INLOOPBACK",
+    "TUNNEL",
+    "VIRTUAL-",
+    "VBDIF",
+    "NVE",
+    "VSI",
+    "M-ETH",
+    "ETH-TRUNK",
+    "BAGG",
+    "BRIDGE-AGGREGATION",
+    "REGISTER-TUNNEL",
+)
+
+
+def is_physical_port(name: str) -> bool:
+    """判断端口名是否为物理端口；Vlan-interface、NULL0、LoopBack 等逻辑端口返回 False。"""
+    text = str(name or "").strip().upper()
+    if not text:
+        return False
+    return not text.startswith(VIRTUAL_PORT_PREFIXES)
+
+
+def arp_switch_last_collected() -> dict[str, str]:
+    """各交换机 ARP 表最近一次采集成功的时间。"""
     with connect() as conn:
-        latest_run = conn.execute(
-            "SELECT MAX(last_run_id) AS r FROM collection_switch_state WHERE kind='arp'"
-        ).fetchone()["r"]
+        rows = conn.execute(
+            "SELECT switch_ip, last_collected_at FROM collection_switch_state WHERE kind='arp'"
+        ).fetchall()
+        return {row["switch_ip"]: row["last_collected_at"] or "" for row in rows}
+
+
+def latest_arp_by_ip() -> dict[str, dict[str, Any]]:
+    # arp_snapshots 保存的是每台设备的当前 ARP 表；按交换机自身最近一次成功采集判断，
+    # 单台设备采集失败时保留它上一次的 ARP，不会让整台设备的地址从定位页消失。
+    with connect() as conn:
         rows = conn.execute(
             """
             SELECT arp.* FROM arp_snapshots arp
@@ -1556,31 +1979,29 @@ def latest_arp_by_ip() -> dict[str, dict[str, Any]]:
               FROM arp_snapshots arp
               JOIN collection_switch_state state
                 ON state.switch_ip = arp.switch_ip AND state.kind = 'arp'
-              WHERE state.last_run_id = ?
               GROUP BY ip
             ) latest ON arp.id = latest.max_id
             WHERE arp.mac != ''
-            """,
-            (latest_run or 0,),
+            """
         ).fetchall()
         return {row["ip"]: row_to_dict(row) for row in rows}
 
 
 def latest_mac_rows() -> list[dict[str, Any]]:
     with connect() as conn:
-        latest_run = conn.execute(
-            "SELECT MAX(last_run_id) AS r FROM collection_switch_state WHERE kind='mac'"
-        ).fetchone()["r"]
         rows = conn.execute(
             """
             SELECT mac.* FROM mac_snapshots mac
             JOIN collection_switch_state state
               ON state.switch_ip = mac.switch_ip AND state.kind = 'mac'
-            WHERE state.last_run_id = ? AND mac.mac != ''
-            """,
-            (latest_run or 0,),
+            WHERE mac.mac != ''
+            """
         ).fetchall()
-        return [row_to_dict(row) for row in rows]
+        return [
+            row_to_dict(row)
+            for row in rows
+            if is_physical_port(row["port_name"])
+        ]
 
 
 def arp_history(ip: str, limit: int = 200) -> list[dict[str, Any]]:
@@ -1588,12 +2009,46 @@ def arp_history(ip: str, limit: int = 200) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT change.*, sw.name AS switch_name
-            FROM arp_changes change LEFT JOIN switches sw ON change.switch_ip = sw.ip
-            WHERE change.ip = ? ORDER BY change.id DESC LIMIT ?
+            FROM arp_changes change JOIN switches sw ON change.switch_ip = sw.ip
+            WHERE change.ip = ? AND change.mac != ''
+            ORDER BY change.id DESC LIMIT ?
             """,
             (ip, limit),
         ).fetchall()
-        return [row_to_dict(row) for row in rows]
+        # 迁移进来的老绑定可能没有任何变更记录，补一条“当前绑定”，
+        # 时间取该交换机最近一次成功采集，避免历史看起来是空的。
+        current = conn.execute(
+            """
+            SELECT arp.switch_ip, arp.ip, arp.mac, arp.if_index, arp.if_name,
+                   COALESCE(state.last_collected_at, arp.collected_at) AS collected_at,
+                   arp.run_id, 'current' AS change_type, sw.name AS switch_name
+            FROM arp_snapshots arp
+            JOIN switches sw ON sw.ip = arp.switch_ip
+            LEFT JOIN collection_switch_state state
+              ON state.switch_ip = arp.switch_ip AND state.kind = 'arp'
+            WHERE arp.ip = ? AND arp.mac != ''
+            """,
+            (ip,),
+        ).fetchall()
+
+    history = [row_to_dict(row) for row in rows]
+    for row in history:
+        # ARP 的接口通常是 Vlan-interface 这类三层逻辑接口，不作为物理位置显示。
+        row["if_name"] = row["if_name"] if is_physical_port(row["if_name"]) else ""
+    seen = {(row["switch_ip"], row["mac"], row["if_name"]) for row in history}
+    newest = max((row["collected_at"] for row in history), default="")
+    current_rows = []
+    for row in current:
+        item = row_to_dict(row)
+        item["if_name"] = item["if_name"] if is_physical_port(item["if_name"]) else ""
+        if (item["switch_ip"], item["mac"], item["if_name"]) in seen:
+            continue
+        if newest and item["collected_at"] < newest:
+            continue
+        current_rows.append(item)
+    merged = current_rows + history
+    merged.sort(key=lambda row: row["collected_at"], reverse=True)
+    return merged
 
 
 def mac_history(mac: str, limit: int = 200) -> list[dict[str, Any]]:
@@ -1601,12 +2056,47 @@ def mac_history(mac: str, limit: int = 200) -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT change.*, sw.name AS switch_name
-            FROM mac_changes change LEFT JOIN switches sw ON change.switch_ip = sw.ip
-            WHERE change.mac = ? ORDER BY change.id DESC LIMIT ?
+            FROM mac_changes change JOIN switches sw ON change.switch_ip = sw.ip
+            WHERE change.mac = ? AND IFNULL(change.port_name, '') != ''
+            ORDER BY change.id DESC LIMIT ?
             """,
             (mac, limit),
         ).fetchall()
-        return [row_to_dict(row) for row in rows]
+        current = conn.execute(
+            """
+            SELECT snap.switch_ip, snap.mac, snap.vlan, snap.if_index, snap.port_name,
+                   snap.entry_type,
+                   COALESCE(state.last_collected_at, snap.collected_at) AS collected_at,
+                   snap.run_id, 'current' AS change_type, sw.name AS switch_name
+            FROM mac_snapshots snap
+            JOIN switches sw ON sw.ip = snap.switch_ip
+            LEFT JOIN collection_switch_state state
+              ON state.switch_ip = snap.switch_ip AND state.kind = 'mac'
+            WHERE snap.mac = ? AND IFNULL(snap.port_name, '') != ''
+            """,
+            (mac,),
+        ).fetchall()
+
+    history = [
+        row_to_dict(row) for row in rows if is_physical_port(row["port_name"])
+    ]
+    seen = {
+        (row["switch_ip"], row["mac"], row["vlan"], row["port_name"]) for row in history
+    }
+    newest = max((row["collected_at"] for row in history), default="")
+    current_rows = []
+    for row in current:
+        item = row_to_dict(row)
+        if not is_physical_port(item["port_name"]):
+            continue
+        if (item["switch_ip"], item["mac"], item["vlan"], item["port_name"]) in seen:
+            continue
+        if newest and item["collected_at"] < newest:
+            continue
+        current_rows.append(item)
+    merged = current_rows + history
+    merged.sort(key=lambda row: row["collected_at"], reverse=True)
+    return merged
 
 
 def build_inventory_locate_items(q: str = "", filter_by: str = "all", limit: int = 500) -> dict[str, Any]:
@@ -1625,6 +2115,11 @@ def build_inventory_locate_items(q: str = "", filter_by: str = "all", limit: int
     for terminal in inventory:
         ip = terminal.get("ip") or ""
         user = users.pop(ip, None) if ip else None
+        port_name = terminal.get("port_name", "") or ""
+        switch_ip = terminal.get("switch_ip", "") or ""
+        if not is_physical_port(port_name):
+            # Vlan-interface、NULL0 等逻辑端口不作为接入位置显示。
+            port_name, switch_ip = "", ""
         item = {
             "ip": ip,
             "mac": terminal["mac"],
@@ -1641,16 +2136,16 @@ def build_inventory_locate_items(q: str = "", filter_by: str = "all", limit: int
             "firstSeen": terminal.get("first_seen", ""),
             "lastSeen": terminal.get("last_seen", ""),
             "macMatches": [{
-                "switch_ip": terminal.get("switch_ip", ""),
-                "switch_name": switch_names.get(terminal.get("switch_ip", ""), terminal.get("switch_ip", "")),
-                "port_name": terminal.get("port_name", ""),
-                "vlan": terminal.get("vlan"),
+                "switch_ip": switch_ip,
+                "switch_name": switch_names.get(switch_ip, switch_ip),
+                "port_name": port_name,
+                "vlan": terminal.get("vlan") if switch_ip else None,
                 "collected_at": terminal.get("last_mac_at", ""),
-            }] if terminal.get("switch_ip") else [],
-            "portName": terminal.get("port_name", ""),
-            "switchIp": terminal.get("switch_ip", ""),
-            "switchName": switch_names.get(terminal.get("switch_ip", ""), ""),
-            "vlan": terminal.get("vlan"),
+            }] if switch_ip else [],
+            "portName": port_name,
+            "switchIp": switch_ip,
+            "switchName": switch_names.get(switch_ip, ""),
+            "vlan": terminal.get("vlan") if switch_ip else None,
         }
         if query and query not in " ".join(str(value).lower() for value in item.values() if not isinstance(value, (dict, list))):
             continue
@@ -1692,6 +2187,7 @@ def build_locate_items(
     if mode != "current":
         raise ValueError("定位模式只能是 inventory 或 current")
     arp_map = latest_arp_by_ip()
+    arp_times = arp_switch_last_collected()
     mac_rows = latest_mac_rows()
     users = {user["ip"]: user for user in list_ip_users()}
     switch_names = get_switch_name_map()
@@ -1742,7 +2238,8 @@ def build_locate_items(
             "note": (user or {}).get("note", ""),
             "arpSwitchIp": (arp or {}).get("switch_ip", ""),
             "arpSwitchName": switch_names.get((arp or {}).get("switch_ip", ""), ""),
-            "arpCollectedAt": (arp or {}).get("collected_at", ""),
+            "arpCollectedAt": arp_times.get((arp or {}).get("switch_ip", ""), "")
+            or (arp or {}).get("collected_at", ""),
             "macMatches": [
                 {
                     "switch_ip": row["switch_ip"],

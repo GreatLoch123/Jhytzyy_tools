@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>医院网络运维可视化平台</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="./screen.css" />
+  </head>
+  <body>
+    <div id="screenRoot" class="screen-root">
+      <div id="screen" class="screen">
+        <header class="screen-header">
+          <div class="header-juxing left"></div>
+          <div class="header-juxing right"></div>
+          <div class="header-side header-left">
+            <span id="zabbixState" class="conn-pill"><i></i>连接中</span>
+            <span id="refreshState" class="refresh-pill">30 秒刷新</span>
+            <a class="back-link" href="./index.html">返回管理台</a>
+          </div>
+          <div class="header-title">
+            <h1>医院网络运维可视化平台</h1>
+            <p>潜江市江汉油田总医院 · 信息科</p>
+          </div>
+          <div class="header-side header-right">
+            <div class="date-line"><span id="screenDate">--</span><span id="screenWeek">--</span></div>
+            <div id="screenTime" class="time-line">--:--:--</div>
+          </div>
+          <div class="header-guang"></div>
+        </header>
+
+        <main class="screen-body">
+          <div class="col col-left">
+            <section class="panel panel-overview">
+              <div class="panel-title"><span>设备总览</span></div>
+              <div class="panel-body">
+                <ul class="kpi-row">
+                  <li class="kpi" style="--ring: url('./assets/screen/left_top_lan.png')">
+                    <div class="kpi-ring"><b id="kpiTotal">0</b></div>
+                    <p>总设备数</p>
+                  </li>
+                  <li class="kpi" style="--ring: url('./assets/screen/left_top_lv.png')">
+                    <div class="kpi-ring"><b id="kpiOnline" style="color: #07f7a8">0</b></div>
+                    <p>在线数</p>
+                  </li>
+                  <li class="kpi" style="--ring: url('./assets/screen/left_top_huang.png')">
+                    <div class="kpi-ring"><b id="kpiOffline" style="color: #e3b337">0</b></div>
+                    <p>离线数</p>
+                  </li>
+                  <li class="kpi" style="--ring: url('./assets/screen/left_top_hong.png')">
+                    <div class="kpi-ring"><b id="kpiAlarm" style="color: #f5023d">0</b></div>
+                    <p>告警次数</p>
+                  </li>
+                </ul>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-title"><span>终端总览</span></div>
+              <div class="panel-sub">
+                <span id="terminalMeta">累计终端 --</span>
+                <span id="terminalCollect">最近采集 --</span>
+              </div>
+              <div class="panel-body">
+                <div class="chart-wrap">
+                  <div id="terminalChart" class="chart"></div>
+                  <div class="chart-center-label">
+                    <b id="terminalCenterValue">0</b>
+                    <span>累计终端</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-title"><span>告警信息</span></div>
+              <div class="panel-sub">
+                <span id="alertMeta">未恢复告警 --</span>
+                <span id="alertUpdated">更新 --</span>
+              </div>
+              <div class="panel-body">
+                <div id="alertViewport" class="alert-viewport">
+                  <div id="alertScroll" class="alert-scroll"></div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <div class="col col-center">
+            <section class="panel panel-topology">
+              <div class="panel-title"><span>核心网络动态拓扑</span></div>
+              <div class="panel-sub topology-sub">
+                <span id="topologyMeta">交换机 -- 台 · 链路 -- 条</span>
+                <span class="legend">
+                  <i class="dot healthy"></i>正常
+                  <i class="dot broken"></i>断开
+                  <i class="dot unknown"></i>未监控
+                </span>
+              </div>
+              <div class="panel-body topology-body">
+                <div class="topology-canvas">
+                  <svg id="screenTopology" viewBox="0 0 930 636" preserveAspectRatio="xMidYMid meet" role="img" aria-label="交换机网络拓扑">
+                    <defs>
+                      <filter id="screenLineGlow" x="-40%" y="-40%" width="180%" height="180%">
+                        <feGaussianBlur stdDeviation="3" result="blur" />
+                        <feMerge>
+                          <feMergeNode in="blur" />
+                          <feMergeNode in="SourceGraphic" />
+                        </feMerge>
+                      </filter>
+                      <linearGradient id="screenHealthyLine" x1="0%" y1="0%" x2="100%" y2="0%">
+                        <stop offset="0%" stop-color="#00d4ff" />
+                        <stop offset="50%" stop-color="#7cffc4" />
+                        <stop offset="100%" stop-color="#00d4ff" />
+                      </linearGradient>
+                      <linearGradient id="screenDownLine" x1="0%" y1="0%" x2="100%" y2="0%">
+                        <stop offset="0%" stop-color="#ff4d6d" />
+                        <stop offset="100%" stop-color="#ffb703" />
+                      </linearGradient>
+                      <linearGradient id="nodeFill" x1="0%" y1="0%" x2="0%" y2="100%">
+                        <stop offset="0%" stop-color="#0b2f63" />
+                        <stop offset="100%" stop-color="#061834" />
+                      </linearGradient>
+                      <linearGradient id="nodeFillDown" x1="0%" y1="0%" x2="0%" y2="100%">
+                        <stop offset="0%" stop-color="#4a1526" />
+                        <stop offset="100%" stop-color="#240a16" />
+                      </linearGradient>
+                    </defs>
+                    <g class="grid-layer"></g>
+                    <g id="screenLinksLayer"></g>
+                    <g id="screenNodesLayer"></g>
+                  </svg>
+                  <div id="topologyEmpty" class="empty-state" hidden>正在读取拓扑数据…</div>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel panel-traffic">
+              <div class="panel-title"><span>核心交换机接口网络监控</span></div>
+              <div class="panel-sub">
+                <span id="trafficMeta">核心交换机 --</span>
+                <span id="trafficTotal">入 -- / 出 --</span>
+              </div>
+              <div class="panel-body">
+                <div id="trafficChart" class="chart"></div>
+                <div id="trafficEmpty" class="empty-state" hidden>正在读取核心接口流量…</div>
+              </div>
+            </section>
+          </div>
+
+          <div class="col col-right">
+            <section class="panel">
+              <div class="panel-title"><span>服务器磁盘占用</span></div>
+              <div class="panel-sub">
+                <span id="diskMeta">每台服务器取使用率最高的分区</span>
+                <span id="diskCount">-- 台已采集</span>
+              </div>
+              <div class="panel-body">
+                <div id="diskList" class="memory-list disk-list"></div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-title"><span>服务器内存占用</span></div>
+              <div class="panel-sub">
+                <span id="memoryMeta">按服务器内存使用率排序</span>
+                <span id="memoryCount">-- 台已采集</span>
+              </div>
+              <div class="panel-body">
+                <div id="memoryList" class="memory-list"></div>
+              </div>
+            </section>
+
+            <section class="panel panel-threat">
+              <div class="panel-title"><span>奇安信天眼告警</span></div>
+              <div class="panel-sub">
+                <span id="threatMeta">今日 -- 条</span>
+                <span id="threatUpdated">等待接收</span>
+              </div>
+              <div class="panel-body threat-body">
+                <div id="threatCounts" class="threat-counts"></div>
+                <div id="threatList" class="threat-list"></div>
+              </div>
+            </section>
+          </div>
+        </main>
+
+        <footer class="screen-footer">
+          <span id="footerSource">数据来源：Zabbix · 交换机清单 · ARP/MAC 采集</span>
+          <span id="footerUpdated">最后更新 --</span>
+        </footer>
+
+        <div id="screenError" class="screen-error" hidden></div>
+      </div>
+    </div>
+
+    <script src="./vendor/echarts.min.js"></script>
+    <script src="./js/screen.js"></script>
+  </body>
+</html>
